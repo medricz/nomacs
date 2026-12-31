@@ -78,8 +78,8 @@ public:
     };
 
     void readMetaData(const DkFileInfo &file, QSharedPointer<QByteArray> ba = QSharedPointer<QByteArray>());
-    bool saveMetaData(const DkFileInfo &file, bool force = false);
-    bool saveMetaData(QSharedPointer<QByteArray> &ba, bool force = false);
+    bool saveMetaData(const DkFileInfo &file, bool force = false, const QByteArray &iccProfile = {});
+    bool saveMetaData(QSharedPointer<QByteArray> &ba, bool force = false, const QByteArray &iccProfile = {});
 
     /**
      * @brief Test if flip is needed after rotation

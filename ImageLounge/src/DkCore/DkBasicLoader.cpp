@@ -1341,6 +1341,43 @@ void DkBasicLoader::convert32BitOrder(void *buffer, uint32_t width) const
 #endif
 }
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+// The sRGB curve for one channel. It's a table because Qt's JPEG 2000 plugin on Linux can't open a formula.
+static QColorSpace sRgbGrayscale()
+{
+    const QColorTransform toLinear = QColorSpace(QColorSpace::SRgb).transformationToColorSpace(QColorSpace::SRgbLinear);
+    QList<uint16_t> curve;
+    for (int i = 0; i < 256; ++i) {
+        const quint16 gray = i * 257;
+        curve.append(toLinear.map(qRgba64(gray, gray, gray, 65535)).red());
+    }
+    QColorSpace colorSpace{QPointF{0.3127, 0.3290}, curve};
+    colorSpace.setDescription("sRGB Grayscale");
+    return colorSpace;
+}
+#endif
+
+// Convert a grayscale image so that JPEG 2000 plugins can save it and open the file again
+static QImage convertGrayscaleForJpeg2000(const QImage &img, const QByteArray &format)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    // Only KImageFormats lists subtypes. Qt's plugins get RGB because the Linux one crashes on Grayscale8.
+    QBuffer buffer;
+    if (!QImageWriter{&buffer, format}.supportedSubTypes().isEmpty()) {
+        QImage gray = img;
+        if (img.colorSpace() == QColorSpace::SRgb) {
+            gray.setColorSpace(sRgbGrayscale()); // converting would lose precision in 16-bit images
+        } else if (img.colorSpace().colorModel() != QColorSpace::ColorModel::Gray) {
+            gray.convertToColorSpace(sRgbGrayscale());
+        }
+        return gray;
+    }
+#else
+    Q_UNUSED(format) // Qt has no grayscale profiles before 6.8
+#endif
+    return img.convertedToColorSpace(QColorSpace::SRgb).convertToFormat(QImage::Format_RGB32);
+}
+
 bool DkBasicLoader::save(const QString &filePath,
                          const QImage &img,
                          QSharedPointer<const DkMetaDataT> metaData,
@@ -1408,20 +1445,37 @@ bool DkBasicLoader::save(const QString &filePath,
     // if the alpha channel is not actually used we can drop it (requires ARGB32)
     bool hasAlpha = DkImage::alphaChannelUsed(sImg);
 
+    const bool isJpeg2000 = suffix.contains(QRegularExpression("(j2k|jp2|jpf|jpx)"));
+    if (isJpeg2000 && sImg.colorCount() > 0 && sImg.allGray() && !sImg.hasAlphaChannel()) {
+        sImg = sImg.convertToFormat(QImage::Format_Grayscale8); // a palette with only shades of gray
+    }
+
     // TODO: use constexpr array scan instead of slow QRegularExpression
     // TODO: eliminate extension check entirely if we can as it is maintenance problem to hardcode these
     // TODO: update any required format conversions based on more current plugins
-    // JPEG 2000 can only handle 32 or 8bit images
     if (!hasAlpha && img.colorTable().empty()
         && !suffix.contains(QRegularExpression("(avif|j2k|jp2|jpf|jpx|jxl|png)"))) {
         sImg = sImg.convertToFormat(QImage::Format_RGB888);
-    } else if (suffix.contains(QRegularExpression("(j2k|jp2|jpf|jpx)")) && sImg.depth() != 32 && sImg.depth() != 8) {
+    } else if (isJpeg2000 && sImg.pixelFormat().colorModel() == QPixelFormat::Grayscale
+               && sImg.colorSpace().isValid()) {
+        sImg = convertGrayscaleForJpeg2000(sImg, suffix.toLatin1());
+    } else if (isJpeg2000 && sImg.depth() != 32 && (sImg.depth() != 8 || sImg.allGray())) {
         if (sImg.hasAlphaChannel()) {
             sImg = sImg.convertToFormat(QImage::Format_ARGB32);
         } else {
             sImg = sImg.convertToFormat(QImage::Format_RGB32);
         }
     }
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    // A grayscale profile isn't valid for RGB, so turn it into an RGB profile with the same curve
+    if (sImg.pixelFormat().colorModel() != QPixelFormat::Grayscale
+        && sImg.colorSpace().colorModel() == QColorSpace::ColorModel::Gray) {
+        QColorSpace colorSpace = sImg.colorSpace();
+        colorSpace.setPrimaries(QColorSpace::Primaries::SRgb);
+        sImg.setColorSpace(colorSpace);
+    }
+#endif
 
     if (suffix.contains(QRegularExpression("(png)")))
         compression = -1;
@@ -1472,6 +1526,12 @@ bool DkBasicLoader::save(const QString &filePath,
                 dstMetaData.fixTIFFAfterSave();
             }
 
+            QByteArray iccProfile;
+            if (isJpeg2000 && sImg.pixelFormat().colorModel() == QPixelFormat::Grayscale) {
+                // KImageFormats doesn't save the profile with OpenJPEG older than 2.5.4
+                iccProfile = sImg.colorSpace().iccProfile();
+            }
+
             try {
                 // set dimensions and thumbnail in exif, reset orientation since image was recompressed
                 bool resetOrientation = true;
@@ -1479,7 +1539,7 @@ bool DkBasicLoader::save(const QString &filePath,
 
                 // write the file
                 bool force = true;
-                saved = dstMetaData.saveMetaData(file.fileName(), force);
+                saved = dstMetaData.saveMetaData(file.fileName(), force, iccProfile);
             } catch (std::exception &e) {
                 saved = false;
                 qWarning() << "[save] exception saving metadata:" << file.fileName() << e.what();
