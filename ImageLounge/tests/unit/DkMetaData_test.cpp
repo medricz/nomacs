@@ -1,7 +1,10 @@
 #include "DkFileInfo.h"
 #include "DkMetaData.h"
 
+#include <QBuffer>
+#include <QColorSpace>
 #include <QImage>
+#include <QImageWriter>
 #include <QTemporaryDir>
 
 #include <gtest/gtest.h>
@@ -138,4 +141,38 @@ TEST(DkMetaData, ClearExifStateResetsDirtyFlagAfterRatingChange)
     EXPECT_TRUE(meta.setRating(0));
     EXPECT_TRUE(meta.isDirty());
     EXPECT_EQ(meta.getRating(), -1);
+}
+
+TEST(DkMetaData, RatedGrayscaleJpeg2000CanBeOpened)
+{
+    QBuffer buffer;
+    if (QImageWriter(&buffer, "jp2").supportedSubTypes().isEmpty()) {
+        GTEST_SKIP() << "needs the JPEG 2000 plugin of KImageFormats";
+    }
+
+    QTemporaryDir tempDir;
+    ASSERT_TRUE(tempDir.isValid());
+    const QString filePath = tempDir.filePath("gray.jp2");
+
+    for (auto format : {QImage::Format_Grayscale8, QImage::Format_Grayscale16}) {
+        SCOPED_TRACE(format);
+        QImage image(16, 16, format); // no color profile, like files from other programs
+        image.fill(Qt::gray);
+        ASSERT_TRUE(image.save(filePath));
+        const QImage before(filePath);
+
+        DkMetaDataT meta;
+        meta.readMetaData(DkFileInfo(filePath));
+        ASSERT_TRUE(meta.setRating(3));
+        ASSERT_TRUE(meta.saveMetaData(DkFileInfo(filePath)));
+
+        const QImage after(filePath);
+        ASSERT_FALSE(after.isNull());
+        EXPECT_EQ(after, before);
+        EXPECT_EQ(after.colorSpace(), before.colorSpace());
+
+        DkMetaDataT saved;
+        saved.readMetaData(DkFileInfo(filePath));
+        EXPECT_EQ(saved.getRating(), 3);
+    }
 }

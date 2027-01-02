@@ -38,11 +38,29 @@
 #include <QObject>
 #include <QRegularExpression>
 #include <QVector2D>
+#include <QtEndian>
 
 #include <iostream>
 
 namespace nmc
 {
+// Return the position and size of the box with the color information in a .jp2 file
+static std::pair<qsizetype, qsizetype> findJp2Header(const QByteArray &file)
+{
+    qsizetype pos = 0;
+    while (pos + 8 <= file.size()) {
+        const qsizetype size = qFromBigEndian<quint32>(file.constData() + pos);
+        if (size < 8 || size > file.size() - pos) {
+            break; // 0: last box, 1: 64-bit size, Exiv2 doesn't support that before the header either
+        }
+        if (file.mid(pos + 4, 4) == "jp2h") {
+            return {pos, size};
+        }
+        pos += size;
+    }
+    return {0, 0};
+}
+
 // DkMetaDataT --------------------------------------------------------------------
 DkMetaDataT::DkMetaDataT()
 {
@@ -166,8 +184,9 @@ void DkMetaDataT::readMetaData(const DkFileInfo &file, QSharedPointer<QByteArray
  *
  * @param fileInfo file to be read and updated
  * @param force update file even if no exif data has been changed
+ * @param iccProfile color profile of a newly saved image, can be empty. Without it a .jp2 keeps its color information
  */
-bool DkMetaDataT::saveMetaData(const DkFileInfo &fileInfo, bool force)
+bool DkMetaDataT::saveMetaData(const DkFileInfo &fileInfo, bool force, const std::optional<QByteArray> &iccProfile)
 {
     if (mExifState != loaded && mExifState != dirty)
         return false;
@@ -183,7 +202,7 @@ bool DkMetaDataT::saveMetaData(const DkFileInfo &fileInfo, bool force)
     }
 
     // Write modified metadata (from this instance) to mExifImg and then to ba (in-memory image file)
-    bool saved = saveMetaData(ba, force);
+    bool saved = saveMetaData(ba, force, iccProfile);
     if (!saved) {
         qDebug() << "[DkMetaDataT] could not save: " << fileInfo.fileName();
         return saved;
@@ -221,8 +240,9 @@ bool DkMetaDataT::saveMetaData(const DkFileInfo &fileInfo, bool force)
  *
  * @param ba in-memory copy of the file to be updated
  * @param force update file even if no exif data has been changed
+ * @param iccProfile color profile of a newly saved image, can be empty. Without it a .jp2 keeps its color information
  */
-bool DkMetaDataT::saveMetaData(QSharedPointer<QByteArray> &ba, bool force)
+bool DkMetaDataT::saveMetaData(QSharedPointer<QByteArray> &ba, bool force, const std::optional<QByteArray> &iccProfile)
 {
     if (!ba)
         return false;
@@ -270,6 +290,16 @@ bool DkMetaDataT::saveMetaData(QSharedPointer<QByteArray> &ba, bool force)
         qWarning() << "[Exiv2] failed to set iptc data";
     }
 
+    if (iccProfile && !iccProfile->isEmpty()) {
+        // Qt has checked it already, Exiv2's own check rejects profiles with extra bytes at the end
+        Exiv2::DataBuf profile(reinterpret_cast<const Exiv2::byte *>(iccProfile->constData()), iccProfile->size());
+#if ((((EXIV2_MAJOR_VERSION) << 16) + ((EXIV2_MINOR_VERSION) << 8) + (EXIV2_PATCH_VERSION)) >= (28 << 8))
+        exifImgN->setIccProfile(std::move(profile), false);
+#else
+        exifImgN->setIccProfile(profile, false);
+#endif
+    }
+
     // NOTE: do not use setComment() here, QImageWriter already seems to preserve it,
     // and this would seem to erase it, at least when writing PNG
 
@@ -288,6 +318,14 @@ bool DkMetaDataT::saveMetaData(QSharedPointer<QByteArray> &ba, bool force)
         QSharedPointer<QByteArray> tmp = QSharedPointer<QByteArray>(
             new QByteArray(reinterpret_cast<const char *>(exifBuf.pData_), exifBuf.size_));
 #endif
+        if (!iccProfile && exifImgN->mimeType() == "image/jp2") {
+            // Exiv2 marks a .jp2 without a profile as sRGB, and plugins can't open one with a single channel then
+            const auto [oldPos, oldSize] = findJp2Header(*ba);
+            const auto [newPos, newSize] = findJp2Header(*tmp);
+            if (oldSize > 0 && newSize > 0) {
+                tmp->replace(newPos, newSize, ba->mid(oldPos, oldSize));
+            }
+        }
         if (tmp->size() > qRound(ba->size() * 0.5f))
             ba = tmp;
         else
