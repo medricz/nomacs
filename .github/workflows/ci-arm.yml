@@ -1,0 +1,26 @@
+name: release-gcc-arm
+on:
+  push:
+    branches:
+      - ci-test/jp2-gray-3
+jobs:
+  release-gcc-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          lfs: true
+      - name: Build the neon image, a fork can't pull it
+        run: docker build -q -t neon -f scripts/docker/Dockerfile.kde-neon.2404 .
+      - name: Configure, build, test, AppImage
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w neon bash -ec '
+            git config --global --add safe.directory /w
+            uname -m; qmake6 -query QT_VERSION; dpkg -l | grep -E "openjp2|kimageformat|exiv2" | cut -c1-90
+            mkdir build; cd build
+            CC=gcc CXX=g++ cmake -G Ninja -DENABLE_QUAZIP=ON ../ImageLounge
+            ninja
+            ninja check
+            ninja appimage
+            ls -l nomacs*.AppImage'
