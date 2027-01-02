@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - main
+      - ci-test/jp2-gray-4
     paths-ignore:
       - appveyor.yml
       - .github/workflows/docker.yml
