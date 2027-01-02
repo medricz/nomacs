@@ -1,11 +1,15 @@
 #include "DkBasicLoader.h"
 #include "DkSettings.h"
 
+#include <QColorSpace>
 #include <QFileInfo>
 #include <QImage>
 #include <QImageReader>
+#include <QImageWriter>
 #include <QTemporaryDir>
 #include <gtest/gtest.h>
+
+#include <algorithm>
 
 using nmc::DkBasicLoader;
 using nmc::DkSettingsManager;
@@ -28,6 +32,27 @@ QImage saveAndLoad(const QTemporaryDir &dir, const QString &fileName, const QIma
     const QString filePath = dir.filePath(fileName);
     EXPECT_TRUE(DkBasicLoader::save(filePath, image, {}, compression));
     return QImage(filePath);
+}
+
+QImage toSRgb(QImage image)
+{
+    if (!image.colorSpace().isValid()) {
+        image.setColorSpace(QColorSpace::SRgb); // same as DkBasicLoader when loading
+    }
+    return image.convertedToColorSpace(QColorSpace::SRgb).convertToFormat(QImage::Format_RGB32);
+}
+
+int maxDifference(const QImage &a, const QImage &b)
+{
+    int diff = 0;
+    for (int y = 0; y < a.height(); y++) {
+        for (int x = 0; x < a.width(); x++) {
+            const QRgb p = a.pixel(x, y);
+            const QRgb q = b.pixel(x, y);
+            diff = std::max({diff, qAbs(qRed(p) - qRed(q)), qAbs(qGreen(p) - qGreen(q)), qAbs(qBlue(p) - qBlue(q))});
+        }
+    }
+    return diff;
 }
 }
 
@@ -93,4 +118,78 @@ TEST(DkBasicLoader, SavePngPreserves16Bpp)
     const QImage image = gradient16Bpp();
     EXPECT_EQ(saveAndLoad(dir, "a.png", image), image);
     EXPECT_EQ(saveAndLoad(dir, "b.PNG", image), image);
+}
+
+TEST(DkBasicLoader, SaveJpeg2000PreservesGrayscaleLook)
+{
+    if (!QImageWriter::supportedImageFormats().contains("jp2")) {
+        GTEST_SKIP() << "no JPEG 2000 plugin";
+    }
+
+    const QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+
+    QImage gray(256, 16, QImage::Format_Grayscale16);
+    for (int y = 0; y < gray.height(); y++) {
+        auto *row = reinterpret_cast<quint16 *>(gray.scanLine(y));
+        for (int x = 0; x < gray.width(); x++) {
+            row[x] = static_cast<quint16>(std::min(x * 257 + y, 65535)); // y only shows with 16 bits
+        }
+    }
+
+    const auto check = [&](QImage::Format format, const QColorSpace &colorSpace) {
+        SCOPED_TRACE("format " + std::to_string(format) + ", " + colorSpace.description().toStdString());
+        QImage image = gray.convertToFormat(format);
+        image.setColorSpace(colorSpace);
+
+        const QString filePath = dir.filePath("gray.jp2");
+        ASSERT_TRUE(DkBasicLoader::save(filePath, image, {}, -1));
+
+        QImage saved(filePath);
+        ASSERT_FALSE(saved.isNull());
+        ASSERT_EQ(saved.size(), image.size());
+        // Qt's plugin on macOS compresses with loss
+        EXPECT_LE(maxDifference(toSRgb(image), toSRgb(saved)), 2);
+        if (saved.format() == QImage::Format_Grayscale16) {
+            saved.setColorSpace(colorSpace); // only compare the pixels
+            EXPECT_EQ(saved, image);
+        }
+    };
+
+    check(QImage::Format_Indexed8, QColorSpace::SRgb);
+    check(QImage::Format_Grayscale8, QColorSpace::SRgb);
+    check(QImage::Format_Grayscale8, QColorSpace::AdobeRgb);
+    check(QImage::Format_Grayscale16, QColorSpace::SRgb);
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    const QColorSpace gamma28{QPointF{0.3127, 0.3290}, QColorSpace::TransferFunction::Gamma, 2.8f};
+    check(QImage::Format_Grayscale8, gamma28);
+    check(QImage::Format_Grayscale16, gamma28);
+#endif
+}
+
+TEST(DkBasicLoader, SaveGrayscaleAsRgbPreservesLook)
+{
+#if QT_VERSION < QT_VERSION_CHECK(6, 8, 0)
+    GTEST_SKIP() << "Qt has no grayscale profiles";
+#else
+    const QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+
+    QImage image(64, 64, QImage::Format_Grayscale16);
+    image.fill(Qt::gray);
+    image.setColorSpace(QColorSpace{QPointF{0.3127, 0.3290}, QColorSpace::TransferFunction::Gamma, 2.8f});
+    const int gray = qGray(toSRgb(image).pixel(32, 32));
+
+    // Qt turns this one into RGB, but keeps the grayscale profile
+    const QImage rotated = image.transformed(QTransform().rotate(45));
+
+    for (const QImage &img : {image, rotated}) {
+        SCOPED_TRACE(img.format());
+        const QImage saved = saveAndLoad(dir, "gray.jpg", img, 100);
+        ASSERT_FALSE(saved.isNull());
+        EXPECT_EQ(saved.colorSpace().colorModel(), QColorSpace::ColorModel::Rgb);
+        EXPECT_NEAR(qGray(toSRgb(saved).pixel(saved.rect().center())), gray, 1);
+    }
+#endif
 }

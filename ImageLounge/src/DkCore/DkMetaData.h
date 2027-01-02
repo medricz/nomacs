@@ -31,6 +31,8 @@
 #include <QSharedPointer>
 #include <QStringList>
 
+#include <optional>
+
 #ifdef HAVE_EXIV2_HPP
 #include <exiv2/exiv2.hpp>
 #else
@@ -78,8 +80,10 @@ public:
     };
 
     void readMetaData(const DkFileInfo &file, QSharedPointer<QByteArray> ba = QSharedPointer<QByteArray>());
-    bool saveMetaData(const DkFileInfo &file, bool force = false);
-    bool saveMetaData(QSharedPointer<QByteArray> &ba, bool force = false);
+    bool saveMetaData(const DkFileInfo &file, bool force = false, const std::optional<QByteArray> &iccProfile = {});
+    bool saveMetaData(QSharedPointer<QByteArray> &ba,
+                      bool force = false,
+                      const std::optional<QByteArray> &iccProfile = {});
 
     /**
      * @brief Test if flip is needed after rotation
